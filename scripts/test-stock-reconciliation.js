@@ -58,7 +58,7 @@ async function stopServer() {
   if (server.exitCode === null) server.kill();
 }
 
-async function request(origin, pathname, { method = "GET", body, cookie = "", csrf = "" } = {}) {
+async function request(origin, pathname, { method = "GET", body, cookie = "", csrf = "", expectedStatus = null } = {}) {
   const headers = {};
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -81,7 +81,11 @@ async function request(origin, pathname, { method = "GET", body, cookie = "", cs
       throw new Error(`${method} ${pathname} returned invalid JSON: ${error.message}`);
     }
   }
-  assert.equal(response.ok, true, `${method} ${pathname} failed (${response.status}): ${text}`);
+  if (expectedStatus === null) {
+    assert.equal(response.ok, true, `${method} ${pathname} failed (${response.status}): ${text}`);
+  } else {
+    assert.equal(response.status, expectedStatus, `${method} ${pathname} returned ${response.status}: ${text}`);
+  }
   return { payload, response, text };
 }
 
@@ -313,7 +317,96 @@ async function run() {
     assert.equal(restartedFrozenItems.find(row => row.id === fish.id).on_hand, 12, "other store balances remain aligned after restart");
     water = (await request(origin, "/api/water", { cookie: session.cookie })).payload;
     assert.ok(water.rules.exemptRooms.includes("Room 1"), "water rule edits persist after restart");
-    console.log("Stock reports, water reports/rules, dashboard alerts, version metadata and PWA checks passed.");
+
+    const archiveDb = new DatabaseSync(databasePath);
+    try {
+      archiveDb.prepare(`
+        INSERT OR REPLACE INTO inventory_month_archives (month, payload, created_at)
+        VALUES (?, ?, ?)
+      `).run("2000-01", JSON.stringify({
+        month: "2000-01",
+        stores: ["Chemical Store"],
+        inventoryColumns: [],
+        items: [{
+          id: hairnet.id,
+          sku: "CHE020",
+          name: "Hairnet",
+          category: "Chemical",
+          store: "Chemical Store",
+          unit: "pieces",
+          active: true,
+          previous_month_quantity: 8,
+          received_stock_quantity: 3,
+          current_quantity: 11,
+          removed: 2,
+          remainder: 9,
+          status_percent: 81.8,
+          status_color: "good",
+          custom_values: {},
+        }],
+      }), new Date().toISOString());
+    } finally {
+      archiveDb.close();
+    }
+
+    const invalidClear = await request(origin, "/api/admin/clear-stock-quantities", {
+      method: "POST",
+      cookie: session.cookie,
+      csrf: session.csrf,
+      body: { confirmation: "CLEAR ALL" },
+      expectedStatus: 400,
+    });
+    assert.equal(invalidClear.response.status, 400, "stock clearing requires its specific confirmation phrase");
+    const clearResult = await request(origin, "/api/admin/clear-stock-quantities", {
+      method: "POST",
+      cookie: session.cookie,
+      csrf: session.csrf,
+      body: { confirmation: "CLEAR STOCK QUANTITIES" },
+    });
+    assert.equal(clearResult.response.status, 200);
+    assert.equal(clearResult.payload.items, 3, "clearing preserves all stock catalog items");
+    const clearedInventory = (await request(origin, "/api/inventory", { cookie: session.cookie })).payload;
+    assert.equal(clearedInventory.items.length, 3);
+    assert.ok(clearedInventory.items.every(item =>
+      item.previous_month_quantity === 0 &&
+      item.received_stock_quantity === 0 &&
+      item.current_quantity === 0 &&
+      item.removed === 0 &&
+      item.remainder === 0 &&
+      item.status_percent === 0,
+    ), "all active inventory quantity columns are zero");
+    const clearedStoreItems = (await request(origin, `/api/items?locationId=${encodeURIComponent(chemical.id)}`, {
+      cookie: session.cookie,
+    })).payload.items;
+    assert.equal(clearedStoreItems.find(item => item.id === hairnet.id).on_hand, 0);
+    assert.deepEqual(new Set(clearedInventory.locations.map(location => location.name)), new Set([
+      "Chemical Store", "Dry Store", "Frozen Store", "Fruit Store", "Protein Store", "Vegetable Store",
+    ]));
+    const clearedRequests = (await request(origin, "/api/requests", { cookie: session.cookie })).payload;
+    assert.equal(clearedRequests.rows.length, 0, "cleared stock requests no longer have active quantities");
+    const clearedRequestArchives = (await request(origin, "/api/requests/archives", { cookie: session.cookie })).payload.archives;
+    assert.ok(clearedRequestArchives.every(archive => archive.rows.length === 0));
+    const clearedInventoryArchives = (await request(origin, "/api/inventory/archives", { cookie: session.cookie })).payload.archives;
+    const retainedArchive = clearedInventoryArchives.find(archive => archive.month === "2000-01");
+    assert.ok(retainedArchive, "inventory archive metadata and entries are retained");
+    assert.equal(retainedArchive.items[0].sku, "CHE020");
+    assert.equal(retainedArchive.items[0].previous_month_quantity, 0);
+    assert.equal(retainedArchive.items[0].received_stock_quantity, 0);
+    assert.equal(retainedArchive.items[0].current_quantity, 0);
+    assert.equal(retainedArchive.items[0].removed, 0);
+    assert.equal(retainedArchive.items[0].remainder, 0);
+    assert.equal(retainedArchive.items[0].status_percent, 0);
+    const clearedAdmin = (await request(origin, "/api/admin", { cookie: session.cookie })).payload;
+    assert.ok(clearedAdmin.audit.some(entry => entry.action === "stock.quantities.clear"));
+
+    await stopServer();
+    output = "";
+    origin = await startServer(port);
+    session = await signIn(origin);
+    const persistedItems = (await request(origin, "/api/items", { cookie: session.cookie })).payload.items;
+    assert.ok(persistedItems.every(item => item.on_hand === 0), "cleared balances remain zero after restart");
+    assert.equal((await request(origin, "/api/requests", { cookie: session.cookie })).payload.rows.length, 0);
+    console.log("Stock reports, water reports/rules, dashboard alerts, version metadata, PWA and stock-quantity clearing checks passed.");
   } finally {
     await stopServer();
     fs.rmSync(tempDir, { recursive: true, force: true });

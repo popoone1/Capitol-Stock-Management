@@ -2524,6 +2524,53 @@ function adminOverview() {
   };
 }
 
+function clearStockQuantities(actor) {
+  const counts = {
+    items: Number(db.prepare("SELECT COUNT(*) AS count FROM items").get().count),
+    batches: Number(db.prepare("SELECT COUNT(*) AS count FROM batches").get().count),
+    movements: Number(db.prepare("SELECT COUNT(*) AS count FROM stock_transactions WHERE voided_at IS NULL").get().count),
+    requests: Number(db.prepare(`
+      SELECT COUNT(DISTINCT COALESCE(request_group_id, id)) AS count
+      FROM stock_transactions
+      WHERE quantity < 0 AND kind IN ('requisition', 'issue')
+        AND voided_at IS NULL AND reversal_of IS NULL
+    `).get().count),
+  };
+  const clearedAt = nowIso();
+  transaction(() => {
+    db.prepare(`
+      UPDATE stock_transactions
+      SET voided_at = ?, voided_by = ?, void_reason = 'Stock quantities cleared by administrator'
+      WHERE voided_at IS NULL
+    `).run(clearedAt, actor.display_name);
+    db.exec("DELETE FROM batches");
+
+    const updateArchive = db.prepare("UPDATE inventory_month_archives SET payload = ? WHERE month = ?");
+    for (const archive of db.prepare("SELECT month, payload FROM inventory_month_archives").all()) {
+      const payload = JSON.parse(archive.payload);
+      for (const item of payload.items || []) {
+        for (const field of [
+          "previous_month_quantity", "received_stock_quantity", "current_month_additions",
+          "current_quantity", "removed", "remainder", "status_percent", "on_hand",
+          "active_batches", "total_quantity", "total", "quantity",
+        ]) {
+          if (Object.hasOwn(item, field)) item[field] = 0;
+        }
+        if (Object.hasOwn(item, "status_color")) item.status_color = "danger";
+      }
+      updateArchive.run(JSON.stringify(payload), archive.month);
+    }
+
+    addAudit(
+      actor,
+      "stock.quantities.clear",
+      `Cleared stock quantities for ${counts.items} items, ${counts.batches} batches, ` +
+        `${counts.requests} requests, and ${counts.movements} stock movements.`,
+    );
+  });
+  return counts;
+}
+
 function resetSystemData(actor) {
   const counts = {
     movements: Number(db.prepare("SELECT COUNT(*) AS count FROM stock_transactions").get().count),
@@ -2942,6 +2989,14 @@ route("POST", "/api/admin/reset", (request, _response, body) => {
   if (body.confirmation !== "CLEAR ALL") throw httpError(400, "Confirm the reset by entering CLEAR ALL.");
   const actor = db.prepare("SELECT * FROM users WHERE id = ?").get(admin.userId);
   return resetSystemData(actor);
+});
+route("POST", "/api/admin/clear-stock-quantities", (request, _response, body) => {
+  const admin = requireAdmin(request, true);
+  if (body.confirmation !== "CLEAR STOCK QUANTITIES") {
+    throw httpError(400, "Confirm by entering CLEAR STOCK QUANTITIES.");
+  }
+  const actor = db.prepare("SELECT * FROM users WHERE id = ?").get(admin.userId);
+  return clearStockQuantities(actor);
 });
 route("GET", "/api/auditor", request => {
   const session = requireSession(request);

@@ -1072,7 +1072,7 @@ function renderAppearanceSettings(settings) {
 function renderAdmin(data = state.admin) {
   if (!data) return `<div class="loading-content"><span class="spinner"></span> Loading admin settings…</div>`;
   state.admin = data;
-  const tabs = ["Users", "Requesters", "Departments", "Housekeeping Areas", "Categories", "Locations", "Inventory columns", "Water rules", "Appearance", "Email", "Audit log", "Clear All"].map(section => `<button class="${state.adminSection === section ? "active" : ""}" data-admin-section="${section}">${section}</button>`).join("");
+  const tabs = ["Users", "Requesters", "Departments", "Housekeeping Areas", "Categories", "Locations", "Inventory columns", "Water rules", "Appearance", "Email", "Audit log", "Clear Stock Quantities", "Clear All"].map(section => `<button class="${state.adminSection === section ? "active" : ""}" data-admin-section="${section}">${section}</button>`).join("");
   let content = "";
   if (state.adminSection === "Users") {
     const users = data.users.map(user => `<tr><td><input class="inline-edit" data-user-name="${user.id}" value="${esc(user.displayName)}" aria-label="Display name for ${esc(user.username)}"><small class="cell-sub">@${esc(user.username)}</small></td><td><select class="user-role" data-user-role="${user.id}" ${user.id === state.bootstrap.user.id ? "disabled" : ""}><option value="user" ${user.role === "user" ? "selected" : ""}>Standard user</option><option value="auditor" ${user.role === "auditor" ? "selected" : ""}>Auditor</option><option value="admin" ${user.role === "admin" ? "selected" : ""}>Administrator</option></select></td><td><select class="user-active" data-user-active="${user.id}" ${user.id === state.bootstrap.user.id ? "disabled" : ""}><option value="true" ${user.active ? "selected" : ""}>Enabled</option><option value="false" ${!user.active ? "selected" : ""}>Disabled</option></select>${user.passwordResetRequired ? `<small class="cell-sub">Password change required</small>` : ""}</td><td>${prettyDate(user.createdAt)}</td><td><div class="admin-row-actions"><button class="button small secondary" data-action="save-user" data-id="${user.id}">Save</button><button class="link-button" data-action="reset-user-password" data-id="${user.id}">${state.bootstrap.passwordPolicy === "strong" ? "Reset password" : "Reset PIN"}</button>${user.id !== state.bootstrap.user.id ? `<button class="button small danger" data-action="delete-user" data-id="${user.id}">Delete</button>` : ""}</div></td></tr>`).join("");
@@ -1106,6 +1106,8 @@ function renderAdmin(data = state.admin) {
   } else if (state.adminSection === "Locations") {
     const locations = data.locations.map(location => `<tr><td><input class="inline-edit" data-location-name="${location.id}" value="${esc(location.name)}" aria-label="Store name"></td><td><select class="user-active" data-location-active="${location.id}"><option value="true" ${location.active ? "selected" : ""}>Enabled</option><option value="false" ${!location.active ? "selected" : ""}>Deleted</option></select></td><td><div class="admin-row-actions"><button class="button small secondary" data-action="save-location" data-id="${location.id}">Save</button><button class="button small danger" data-action="delete-location" data-id="${location.id}" ${!location.active ? "disabled" : ""}>Delete</button></div></td></tr>`).join("");
     content = `<div class="admin-grid"><section class="card admin-card"><div class="panel-heading"><div><span class="section-label">STOCK LOCATIONS</span><h2>Stores</h2><p>Edit store names or delete stores. Reassign active items and clear stock before deleting a store.</p></div></div><div class="table-scroll"><table class="data-table"><thead><tr><th>STORE</th><th>STATUS</th><th>ACTIONS</th></tr></thead><tbody>${locations}</tbody></table></div></section><section class="card admin-card"><div class="panel-heading"><div><span class="section-label">EXPAND YOUR STORES</span><h2>Add store</h2></div></div><form id="location-form" class="stack-form">${field("STORE NAME *", "name", "text", { required: true, minlength: 2, maxlength: 80, placeholder: "e.g. Annex Store" })}<button type="submit" class="button primary">Add store</button></form></section></div>`;
+  } else if (state.adminSection === "Clear Stock Quantities") {
+    content = `<section class="card admin-card reset-card"><div class="panel-heading"><div><span class="section-label">ADMIN STOCK ACTION</span><h2>Clear All Stock Quantities</h2><p>Set all inventory balances and request quantities to zero across every store, including monthly inventory archives. Stock items, stores, categories, and other system settings will remain.</p></div><span class="reset-warning">0</span></div><div class="reset-details"><strong>What this clears</strong><p>Previous-month stock, current stock, stock received, removed quantities, remainders, and active stock requests. Existing stock movement records are retained for audit history but will no longer count toward balances or requests.</p></div><button type="button" class="button danger" data-action="clear-stock-quantities">Clear All Stock Quantities</button></section>`;
   } else if (state.adminSection === "Clear All") {
     content = `<section class="card admin-card reset-card"><div class="panel-heading"><div><span class="section-label">DESTRUCTIVE ADMIN ACTION</span><h2>Clear all system data</h2><p>This permanently removes inventory items, stock batches and movements, water records, monthly inventory and request archives, custom inventory columns and values, custom stores/categories, requesters and historical audit entries. All user accounts remain.</p></div><span class="reset-warning">!</span></div><div class="reset-details"><strong>What remains</strong><p>The app's standard stores, default categories and standard requester lists are restored so the system can be used again. Custom Gmail settings are cleared, and the reset itself is recorded in the audit log.</p></div><button type="button" class="button danger" data-action="clear-all">Clear All</button></section>`;
   } else {
@@ -1779,6 +1781,27 @@ document.addEventListener("click", async event => {
       state.bootstrap = { ...state.bootstrap, ...await api("/api/bootstrap") };
       state.inventory = await api("/api/inventory");
       toast(`System cleared. ${result.counts.users} user accounts were retained.`);
+      await reloadAdmin();
+    } catch (error) { toast(error.message, true); }
+    finally { if (target.isConnected) setLoading(target, false); }
+  } else if (target.dataset.action === "clear-stock-quantities") {
+    if (!window.confirm("Clear all stock balances and requests across every store? Items, stores, and categories will remain. This cannot be undone.")) return;
+    const confirmation = window.prompt('Type "CLEAR STOCK QUANTITIES" to confirm.');
+    if (confirmation !== "CLEAR STOCK QUANTITIES") {
+      if (confirmation !== null) toast("Stock quantity clearing cancelled because the confirmation did not match.", true);
+      return;
+    }
+    setLoading(target, true, "Clearing stock quantities…");
+    try {
+      const result = await api("/api/admin/clear-stock-quantities", {
+        method: "POST",
+        body: { confirmation },
+      });
+      state.inventory = await api("/api/inventory");
+      state.inventoryArchives = (await api("/api/inventory/archives")).archives;
+      state.requests = await api("/api/requests");
+      state.requestArchives = (await api("/api/requests/archives")).archives;
+      toast(`Stock quantities cleared for ${result.items} items; item and store records were retained.`);
       await reloadAdmin();
     } catch (error) { toast(error.message, true); }
     finally { if (target.isConnected) setLoading(target, false); }
