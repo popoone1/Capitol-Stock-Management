@@ -927,6 +927,13 @@ function ensurePreviousMonthInventoryArchive() {
   `).run(month, JSON.stringify(payload), nowIso());
 }
 
+function refreshInventoryMonthArchive(month) {
+  if (!month || !db.prepare("SELECT 1 FROM inventory_month_archives WHERE month = ?").get(month)) return;
+  const payload = buildInventoryMonthArchive(month);
+  db.prepare("UPDATE inventory_month_archives SET payload = ?, created_at = ? WHERE month = ?")
+    .run(JSON.stringify(payload), nowIso(), month);
+}
+
 function listInventoryArchives() {
   return db.prepare("SELECT month, payload, created_at FROM inventory_month_archives ORDER BY month DESC")
     .all().map(row => ({ ...JSON.parse(row.payload), created_at: row.created_at }));
@@ -1603,6 +1610,9 @@ function updateItem(id, body, actor) {
       }
     }
     saveInventoryColumnValues(existing.id, body.customValues);
+    if (Math.abs(previousMonthDelta) > 0.000001) {
+      refreshInventoryMonthArchive(previousMonthKey(monthStart.slice(0, 7)));
+    }
     addAudit(actor, "item.update", `${existing.sku} → ${sku} — ${name} in ${store}; previous month quantity ${currentPreviousMonthQuantity} → ${previousMonthQuantity}; received stock ${currentReceivedStockQuantity} → ${receivedStockQuantity}`);
   });
   return stockItems({ includeInactive: true }).find(row => row.id === id);

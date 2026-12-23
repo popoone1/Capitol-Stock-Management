@@ -102,6 +102,7 @@ async function signIn(origin) {
 async function run() {
   const port = await unusedPort();
   let origin = await startServer(port);
+  let previousMonthArchiveKey = "";
   try {
     await request(origin, "/api/setup", {
       method: "POST",
@@ -317,6 +318,77 @@ async function run() {
     assert.equal(restartedFrozenItems.find(row => row.id === fish.id).on_hand, 12, "other store balances remain aligned after restart");
     water = (await request(origin, "/api/water", { cookie: session.cookie })).payload;
     assert.ok(water.rules.exemptRooms.includes("Room 1"), "water rule edits persist after restart");
+
+    await stopServer();
+    const snapshotDb = new DatabaseSync(databasePath);
+    try {
+      const currentDate = new Date();
+      const currentMonth = `${currentDate.getFullYear()}-${String(currentDate.getMonth() + 1).padStart(2, "0")}`;
+      previousMonthArchiveKey = currentDate.getMonth() === 0
+        ? `${currentDate.getFullYear() - 1}-12`
+        : `${currentDate.getFullYear()}-${String(currentDate.getMonth()).padStart(2, "0")}`;
+      snapshotDb.prepare(`
+        INSERT OR REPLACE INTO inventory_month_archives (month, payload, created_at)
+        VALUES (?, ?, ?)
+      `).run(previousMonthArchiveKey, JSON.stringify({
+        month: previousMonthArchiveKey,
+        stores: ["Chemical Store"],
+        inventoryColumns: [],
+        items: [{
+          id: emptyItem.id,
+          sku: emptyItem.sku,
+          name: emptyItem.name,
+          category: emptyItem.category,
+          store: emptyItem.store,
+          unit: emptyItem.unit,
+          active: true,
+          previous_month_quantity: 0,
+          received_stock_quantity: 0,
+          current_quantity: 0,
+          removed: 0,
+          remainder: 0,
+          status_percent: 0,
+          status_color: "danger",
+          custom_values: {},
+        }],
+      }), new Date().toISOString());
+      assert.ok(currentMonth > previousMonthArchiveKey, "previous-month archive fixture targets the opening-stock period");
+    } finally {
+      snapshotDb.close();
+    }
+
+    output = "";
+    origin = await startServer(port);
+    session = await signIn(origin);
+    await request(origin, `/api/admin/items/${encodeURIComponent(emptyItem.id)}`, {
+      method: "PUT",
+      cookie: session.cookie,
+      csrf: session.csrf,
+      body: {
+        sku: emptyItem.sku,
+        name: emptyItem.name,
+        category: emptyItem.category,
+        store: emptyItem.store,
+        unit: emptyItem.unit,
+        reorderLevel: 0,
+        previousMonthQuantity: 4,
+        receivedStockQuantity: 0,
+        customValues: {},
+      },
+    });
+    const updatedOpeningInventory = (await request(origin, "/api/inventory", { cookie: session.cookie })).payload;
+    const updatedOpeningItem = updatedOpeningInventory.items.find(item => item.id === emptyItem.id);
+    assert.equal(updatedOpeningItem.previous_month_quantity, 4, "editing previous-month stock overrides any stale archive value");
+    assert.equal(updatedOpeningItem.current_quantity, 4);
+    assert.equal(updatedOpeningItem.remainder, 4);
+    const updatedOpeningItems = (await request(origin, `/api/items?locationId=${encodeURIComponent(chemical.id)}`, {
+      cookie: session.cookie,
+    })).payload.items;
+    assert.equal(updatedOpeningItems.find(item => item.id === emptyItem.id).on_hand, 4, "opening stock edits update stock issue availability");
+    const updatedOpeningArchives = (await request(origin, "/api/inventory/archives", { cookie: session.cookie })).payload.archives;
+    const updatedClosingItem = updatedOpeningArchives.find(archive => archive.month === previousMonthArchiveKey)
+      ?.items.find(item => item.id === emptyItem.id);
+    assert.equal(updatedClosingItem?.remainder, 4, "previous-month archive reflects the corrected opening balance");
 
     const archiveDb = new DatabaseSync(databasePath);
     try {
