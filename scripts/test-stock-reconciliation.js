@@ -319,6 +319,50 @@ async function run() {
     water = (await request(origin, "/api/water", { cookie: session.cookie })).payload;
     assert.ok(water.rules.exemptRooms.includes("Room 1"), "water rule edits persist after restart");
 
+    for (const item of [hairnet, fish, emptyItem]) {
+      await request(origin, `/api/admin/items/${encodeURIComponent(item.id)}`, {
+        method: "DELETE",
+        cookie: session.cookie,
+        csrf: session.csrf,
+        body: {},
+      });
+    }
+    const archivedBeforeRestore = (await request(origin, "/api/admin/archived-items", { cookie: session.cookie })).payload.items;
+    assert.deepEqual(new Set(archivedBeforeRestore.map(item => item.id)), new Set([hairnet.id, fish.id, emptyItem.id]));
+    assert.equal((await request(origin, "/api/inventory", { cookie: session.cookie })).payload.items.length, 0,
+      "archived items are not in active inventory");
+    const invalidBulkRestore = await request(origin, "/api/admin/archived-items/restore", {
+      method: "POST",
+      cookie: session.cookie,
+      csrf: session.csrf,
+      body: { itemIds: [fish.id, "missing-item-id"] },
+      expectedStatus: 404,
+    });
+    assert.equal(invalidBulkRestore.response.status, 404);
+    assert.equal((await request(origin, "/api/admin/archived-items", { cookie: session.cookie })).payload.items.length, 3,
+      "bulk restore rejects all IDs atomically if any selected item is invalid");
+    const singleRestore = await request(origin, "/api/admin/archived-items/restore", {
+      method: "POST",
+      cookie: session.cookie,
+      csrf: session.csrf,
+      body: { itemIds: [hairnet.id] },
+    });
+    assert.equal(singleRestore.payload.restored, 1, "an archived item can be restored individually");
+    assert.equal((await request(origin, "/api/inventory", { cookie: session.cookie })).payload.items
+      .find(item => item.id === hairnet.id).on_hand, 9, "individual restoration preserves existing stock");
+    const bulkRestore = await request(origin, "/api/admin/archived-items/restore", {
+      method: "POST",
+      cookie: session.cookie,
+      csrf: session.csrf,
+      body: { itemIds: [fish.id, emptyItem.id] },
+    });
+    assert.equal(bulkRestore.payload.restored, 2, "multiple archived items can be restored in one operation");
+    const restoredInventory = (await request(origin, "/api/inventory", { cookie: session.cookie })).payload;
+    assert.equal(restoredInventory.items.length, 3, "all restored catalog items return to active inventory");
+    assert.equal(restoredInventory.items.find(item => item.id === fish.id).on_hand, 12,
+      "bulk restoration preserves the selected items' existing stock");
+    assert.equal((await request(origin, "/api/admin/archived-items", { cookie: session.cookie })).payload.items.length, 0);
+
     await stopServer();
     const snapshotDb = new DatabaseSync(databasePath);
     try {

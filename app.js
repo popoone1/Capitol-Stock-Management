@@ -11,6 +11,7 @@ const state = {
   inventory: { items: [], locations: [] },
   inventoryArchives: [],
   archivedItems: [],
+  selectedArchivedItems: new Set(),
   requestArchives: [],
   inventorySection: "active",
   issueItems: [],
@@ -643,16 +644,17 @@ function renderInventory(data) {
     );
     const columns = data.inventoryColumns || state.bootstrap.inventoryColumns || [];
     const rows = archived.map(item => `<tr>
+      <td><input type="checkbox" data-archived-item-select="${esc(item.id)}" ${state.selectedArchivedItems.has(item.id) ? "checked" : ""} aria-label="Select ${esc(item.name)}"></td>
       <td><span class="sku">${esc(item.sku)}</span></td><td><strong>${esc(item.name)}</strong></td>
       <td>${esc(item.store)}</td><td>${esc(item.category)}</td><td>${number(item.on_hand)} ${esc(item.unit)}</td>
       <td>${prettyDate(item.updated_at)}</td>
       ${columns.map(column => `<td>${esc(item.custom_values?.[column.id] || "—")}</td>`).join("")}
-      <td><button type="button" class="button small danger" data-action="permanently-delete-item" data-id="${esc(item.id)}">Delete permanently</button></td>
+      <td><div class="admin-row-actions"><button type="button" class="button small secondary" data-action="restore-archived-item" data-id="${esc(item.id)}">Restore</button><button type="button" class="button small danger" data-action="permanently-delete-item" data-id="${esc(item.id)}">Delete permanently</button></div></td>
     </tr>`).join("");
-    const archiveHeadings = `<tr><th>SKU</th><th>ITEM</th><th>STORE</th><th>CATEGORY</th><th>ON HAND</th><th>ARCHIVED / UPDATED</th>${columns.map(column => `<th>${esc(column.name)}</th>`).join("")}<th>ACTIONS</th></tr>`;
-    const toolbar = `<div class="table-toolbar"><label class="search-input"><span>⌕</span><input id="inventory-search" placeholder="Search archived SKU or item name" value="${esc(query)}" /></label><span class="result-count">${archived.length} archived items</span></div>`;
-    return `${pageHeading("ARCHIVED CATALOG ITEMS", "Inventory archive", "Archived items remain here until permanently deleted.", `<button type="button" class="button secondary" data-action="show-active-items">← Active inventory</button>`)}
-      <section class="card inventory-card">${toolbar}<div class="table-scroll"><table class="data-table wide-table"><thead>${archiveHeadings}</thead><tbody>${rows || `<tr><td colspan="${7 + columns.length}"><div class="empty-state"><span>▦</span><strong>No archived items</strong><p>Items archived from active inventory will appear here.</p></div></td></tr>`}</tbody></table></div></section>`;
+    const archiveHeadings = `<tr><th><input type="checkbox" data-select-all-archived ${archived.length && archived.every(item => state.selectedArchivedItems.has(item.id)) ? "checked" : ""} aria-label="Select all visible archived items"></th><th>SKU</th><th>ITEM</th><th>STORE</th><th>CATEGORY</th><th>ON HAND</th><th>ARCHIVED / UPDATED</th>${columns.map(column => `<th>${esc(column.name)}</th>`).join("")}<th>ACTIONS</th></tr>`;
+    const toolbar = `<div class="table-toolbar"><label class="search-input"><span>⌕</span><input id="inventory-search" placeholder="Search archived SKU or item name" value="${esc(query)}" /></label><span class="result-count">${archived.length} archived items · ${state.selectedArchivedItems.size} selected</span><button type="button" class="button primary" data-action="restore-selected-archived-items" ${state.selectedArchivedItems.size ? "" : "disabled"}>Restore selected</button></div>`;
+    return `${pageHeading("ARCHIVED CATALOG ITEMS", "Inventory archive", "Restore one archived item or select several to restore them together.", `<button type="button" class="button secondary" data-action="show-active-items">← Active inventory</button>`)}
+      <section class="card inventory-card">${toolbar}<div class="table-scroll"><table class="data-table wide-table"><thead>${archiveHeadings}</thead><tbody>${rows || `<tr><td colspan="${8 + columns.length}"><div class="empty-state"><span>▦</span><strong>No archived items</strong><p>Items archived from active inventory will appear here.</p></div></td></tr>`}</tbody></table></div></section>`;
   }
   const items = data.items.filter(item => (!query || `${item.name} ${item.sku}`.toLowerCase().includes(query.toLowerCase())) && (!category || item.category === category));
   const stores = state.bootstrap.stores || [];
@@ -1499,6 +1501,33 @@ async function openInventoryAction(action, itemId = "") {
   }
 }
 
+async function restoreArchivedItems(itemIds, buttonElement) {
+  const ids = [...new Set(itemIds.filter(Boolean))];
+  if (!ids.length) return toast("Select one or more archived items to restore.", true);
+  const items = ids.map(id => state.archivedItems.find(item => item.id === id)).filter(Boolean);
+  if (!items.length) return toast("The selected archived items are no longer available. Refresh and try again.", true);
+  const summary = items.length === 1
+    ? `"${items[0].name}" (SKU ${items[0].sku})`
+    : `${items.length} archived items`;
+  if (!window.confirm(`Restore ${summary} to active inventory? Their existing stock and movement history will be preserved.`)) return;
+  setLoading(buttonElement, true, "Restoring…");
+  try {
+    const result = await api("/api/admin/archived-items/restore", {
+      method: "POST",
+      body: { itemIds: ids },
+    });
+    state.archivedItems = (await api("/api/admin/archived-items")).items;
+    state.selectedArchivedItems.clear();
+    state.inventory = await api("/api/inventory");
+    toast(`${result.restored} item${result.restored === 1 ? "" : "s"} restored to active inventory.`);
+    render(renderInventory(state.inventory));
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    if (buttonElement?.isConnected) setLoading(buttonElement, false);
+  }
+}
+
 document.addEventListener("click", async event => {
   const target = event.target.closest("button, a");
   if (!target) {
@@ -1654,12 +1683,14 @@ document.addEventListener("click", async event => {
     setLoading(target, true, "Loading archive…");
     try {
       state.archivedItems = (await api("/api/admin/archived-items")).items;
+      state.selectedArchivedItems.clear();
       state.inventorySection = "archive";
       render(renderInventory(state.inventory));
     } catch (error) { toast(error.message, true); }
     finally { if (target.isConnected) setLoading(target, false); }
   } else if (target.dataset.action === "show-active-items") {
     state.inventorySection = "active";
+    state.selectedArchivedItems.clear();
     try {
       state.inventory = await api("/api/inventory");
       render(renderInventory(state.inventory));
@@ -1674,6 +1705,10 @@ document.addEventListener("click", async event => {
       await navigate("Inventory");
     } catch (error) { toast(error.message, true); }
     finally { if (target.isConnected) setLoading(target, false); }
+  } else if (target.dataset.action === "restore-archived-item") {
+    await restoreArchivedItems([target.dataset.id], target);
+  } else if (target.dataset.action === "restore-selected-archived-items") {
+    await restoreArchivedItems([...state.selectedArchivedItems], target);
   } else if (target.dataset.action === "permanently-delete-item") {
     const item = state.archivedItems.find(row => row.id === target.dataset.id);
     if (!item || !window.confirm(`Permanently delete "${item.name}" (SKU ${item.sku}) and all its stock batches and movement history? This cannot be undone, and the SKU will become available again.`)) return;
@@ -1681,6 +1716,7 @@ document.addEventListener("click", async event => {
     try {
       await api(`/api/admin/archived-items/${encodeURIComponent(item.id)}`, { method: "DELETE", body: {} });
       state.archivedItems = (await api("/api/admin/archived-items")).items;
+      state.selectedArchivedItems.delete(item.id);
       toast("Item and related stock history deleted successfully. Its SKU is available again.");
       render(renderInventory(state.inventory));
     } catch (error) { toast(error.message, true); }
@@ -2017,7 +2053,22 @@ function collectReportFormData(form) {
 }
 
 document.addEventListener("change", async event => {
-  if (event.target.closest("#appearance-form")) {
+  if (event.target.matches("[data-archived-item-select]")) {
+    const itemId = event.target.dataset.archivedItemSelect;
+    if (event.target.checked) state.selectedArchivedItems.add(itemId);
+    else state.selectedArchivedItems.delete(itemId);
+    render(renderInventory(state.inventory));
+  } else if (event.target.matches("[data-select-all-archived]")) {
+    const visibleItems = (state.archivedItems || []).filter(item =>
+      !document.querySelector("#inventory-search")?.value ||
+      `${item.name} ${item.sku}`.toLowerCase().includes(document.querySelector("#inventory-search").value.toLowerCase()),
+    );
+    for (const item of visibleItems) {
+      if (event.target.checked) state.selectedArchivedItems.add(item.id);
+      else state.selectedArchivedItems.delete(item.id);
+    }
+    render(renderInventory(state.inventory));
+  } else if (event.target.closest("#appearance-form")) {
     updateAppearancePreview();
   } else if (event.target.matches('#stock-issue-form [name="department"]')) {
     const department = event.target.value;

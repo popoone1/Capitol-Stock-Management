@@ -1853,6 +1853,33 @@ function deleteItem(id, actor) {
   return { archived: true };
 }
 
+function restoreArchivedItems(itemIds, actor) {
+  if (!Array.isArray(itemIds) || itemIds.length === 0 || itemIds.length > 500 ||
+      itemIds.some(id => typeof id !== "string" || !id.trim())) {
+    throw httpError(400, "Select between 1 and 500 archived items to restore.");
+  }
+  const ids = [...new Set(itemIds.map(id => id.trim()))];
+  const items = ids.map(id => itemById(id, false));
+  const alreadyActive = items.find(item => item.active);
+  if (alreadyActive) throw httpError(409, `Item ${alreadyActive.sku} is already active.`);
+  for (const item of items) {
+    if (!db.prepare("SELECT 1 FROM locations WHERE active = 1 AND name = ? COLLATE NOCASE").get(item.store)) {
+      throw httpError(409, `Cannot restore ${item.sku}: its store "${item.store}" is inactive. Reactivate the store first.`);
+    }
+  }
+  transaction(() => {
+    const restoredAt = nowIso();
+    const restore = db.prepare("UPDATE items SET active = 1, updated_at = ? WHERE id = ? AND active = 0");
+    for (const item of items) restore.run(restoredAt, item.id);
+    addAudit(
+      actor,
+      "item.restore",
+      `Restored ${items.length} archived item${items.length === 1 ? "" : "s"}: ${items.map(item => `${item.sku} — ${item.name}`).join("; ")}`,
+    );
+  });
+  return { restored: items.length, itemIds: ids };
+}
+
 function permanentlyDeleteArchivedItem(id, actor) {
   const item = itemById(id, false);
   if (item.active) throw httpError(409, "Only archived items can be permanently deleted.");
@@ -3127,6 +3154,11 @@ route("DELETE", "/api/admin/items/:id", (request, _response, _body) => {
   const id = new URL(request.url, `http://${HOST}:${PORT}`).pathname.split("/").pop();
   const actor = db.prepare("SELECT * FROM users WHERE id = ?").get(admin.userId);
   return deleteItem(id, actor);
+});
+route("POST", "/api/admin/archived-items/restore", (request, _response, body) => {
+  const admin = requireAdmin(request, true);
+  const actor = db.prepare("SELECT * FROM users WHERE id = ?").get(admin.userId);
+  return restoreArchivedItems(body.itemIds, actor);
 });
 route("DELETE", "/api/admin/archived-items/:id", (request, _response, _body) => {
   const admin = requireAdmin(request, true);
